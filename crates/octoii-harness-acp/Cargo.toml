@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-agent-client-protocol = { version = "=5.6.1", features = ["unstable_protocol_v2", "unstable_session_fork"] }
+agent-client-protocol = "=5.6.1"
 async-trait.workspace = true
 octoii-harness-core.workspace = true
 semver = "1"

@@ -221,12 +221,6 @@ pub enum TurnEventKind {
     ThoughtDelta {
         text: String,
     },
-    TextReplacement {
-        text: String,
-    },
-    ThoughtReplacement {
-        text: String,
-    },
     ToolCall {
         request_id: String,
         name: String,

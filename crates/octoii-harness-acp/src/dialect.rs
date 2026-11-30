@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol::{schema::ProtocolVersion, v2::schema::InitializeResponse};
+use agent_client_protocol::{schema::ProtocolVersion, v1::schema::InitializeResponse};
 use octoii_harness_core::{
     AccountStatus, ContinuationOperation, EnvSanitizer, HarnessCapabilities, HarnessControl,
     HarnessError, NativeInteraction, ProfileBinding,
@@ -10,7 +10,11 @@ use octoii_harness_core::{
 use semver::{Version, VersionReq};
 use tokio::process::Command;
 
-/// ACP V2 launch and account policy for the supported coding agents.
+const CONTROLS: [HarnessControl; 2] = [HarnessControl::Interrupt, HarnessControl::Stop];
+const INTERACTIONS: [NativeInteraction; 2] =
+    [NativeInteraction::Approval, NativeInteraction::StepList];
+
+/// ACP v1 launch and account policy for the supported coding agents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcpProvider {
     Antigravity,
@@ -52,7 +56,7 @@ impl AcpProvider {
                 &["acp", "--disable-telemetry"],
                 ProfileBinding::Antigravity,
                 &[],
-                &["accept-edits", "auto", "plan"],
+                &["default", "accept-edits", "auto", "plan"],
             ),
             Self::OpenCode => (
                 "opencode",
@@ -113,17 +117,12 @@ impl AcpProvider {
             Self::Kiro => ("kiro", "kiro-cli", &["acp"], ProfileBinding::Home, &[], &[]),
         };
         let mut declared = HarnessCapabilities {
-            controls: BTreeSet::from([HarnessControl::Interrupt, HarnessControl::Stop]),
+            controls: BTreeSet::from(CONTROLS),
             continuation: BTreeSet::from([
                 ContinuationOperation::Resume,
                 ContinuationOperation::SwitchModel,
             ]),
-            interactions: BTreeSet::from([
-                NativeInteraction::Approval,
-                NativeInteraction::Question,
-                NativeInteraction::StepList,
-                NativeInteraction::Exploration,
-            ]),
+            interactions: BTreeSet::from(INTERACTIONS),
             ..HarnessCapabilities::default()
         };
         if !modes.is_empty() {
@@ -163,14 +162,8 @@ impl AcpProvider {
             credentials,
             expected_agent_name,
             versions,
-            protocol_versions: BTreeSet::from([2]),
             required_environment: BTreeSet::new(),
             declared,
-            operations: AcpOperations {
-                fork: true,
-                cancel_tool_call: true,
-                cancel_terminal: true,
-            },
         }
     }
 }
@@ -235,10 +228,8 @@ pub struct AcpDialect {
     credentials: CredentialBinding,
     expected_agent_name: Option<&'static str>,
     versions: Option<VersionReq>,
-    protocol_versions: BTreeSet<u16>,
     required_environment: BTreeSet<String>,
     declared: HarnessCapabilities,
-    operations: AcpOperations,
 }
 
 impl std::fmt::Debug for AcpDialect {
@@ -251,24 +242,15 @@ impl std::fmt::Debug for AcpDialect {
     }
 }
 
-/// Capability bounds for v2 operations specific to ACP.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AcpOperations {
-    pub fork: bool,
-    pub cancel_tool_call: bool,
-    pub cancel_terminal: bool,
-}
-
 /// ACP stdio configuration for a local executable registered by the host.
 pub struct CustomAcpDialect {
     pub id: String,
     pub executable: PathBuf,
     pub argv: Vec<OsString>,
     pub supported_versions: VersionReq,
-    pub protocol_versions: BTreeSet<u16>,
+    pub protocol_versions: Vec<u16>,
     pub required_environment: BTreeSet<String>,
     pub capabilities: HarnessCapabilities,
-    pub operations: AcpOperations,
 }
 
 impl AcpDialect {
@@ -278,15 +260,18 @@ impl AcpDialect {
                 "ACP id and executable are required".into(),
             ));
         }
-        if config.protocol_versions != BTreeSet::from([2]) {
+        if config.protocol_versions != [ProtocolVersion::V1.as_u16()] {
             return Err(HarnessError::Unsupported(
-                "ACP plugins must declare protocol version 2".into(),
+                "ACP plugins must declare protocol version 1".into(),
             ));
         }
-        let mut implemented = config.capabilities.clone();
+        let mut implemented = config.capabilities;
         implemented
             .controls
-            .retain(|control| matches!(control, HarnessControl::Interrupt | HarnessControl::Stop));
+            .retain(|control| CONTROLS.contains(control));
+        implemented
+            .interactions
+            .retain(|interaction| INTERACTIONS.contains(interaction));
         Ok(Self {
             id: config.id,
             executable: config.executable,
@@ -296,10 +281,8 @@ impl AcpDialect {
             credentials: CredentialBinding::Profile,
             expected_agent_name: None,
             versions: Some(config.supported_versions),
-            protocol_versions: config.protocol_versions,
             required_environment: config.required_environment,
             declared: implemented,
-            operations: config.operations,
         })
     }
 
@@ -319,10 +302,6 @@ impl AcpDialect {
         &self.declared
     }
 
-    pub fn declared_operations(&self) -> AcpOperations {
-        self.operations
-    }
-
     /// Select the executable installed by the host while keeping the dialect's arguments and policy.
     pub fn with_executable(mut self, executable: impl Into<PathBuf>) -> Self {
         self.executable = executable.into();
@@ -333,15 +312,15 @@ impl AcpDialect {
         &self,
         response: &InitializeResponse,
     ) -> Result<HarnessCapabilities, HarnessError> {
-        if response.protocol_version != ProtocolVersion::V2 || !self.protocol_versions.contains(&2)
-        {
+        if response.protocol_version != ProtocolVersion::V1 {
             return Err(HarnessError::Unsupported(format!(
                 "{} returned unsupported ACP protocol version {}",
                 self.id, response.protocol_version
             )));
         }
+        let agent_info = response.agent_info.as_ref();
         if let Some(expected) = self.expected_agent_name
-            && response.info.name != expected
+            && agent_info.is_none_or(|info| info.name != expected)
         {
             return Err(HarnessError::Unsupported(format!(
                 "{} returned an unexpected ACP agent identity",
@@ -349,8 +328,8 @@ impl AcpDialect {
             )));
         }
         if let Some(requirement) = &self.versions
-            && Version::parse(&response.info.version)
-                .ok()
+            && agent_info
+                .and_then(|info| Version::parse(&info.version).ok())
                 .is_none_or(|version| !requirement.matches(&version))
         {
             return Err(HarnessError::Unsupported(format!(
@@ -358,13 +337,13 @@ impl AcpDialect {
                 self.id
             )));
         }
-        if response.capabilities.session.is_none() {
-            return Err(HarnessError::Unsupported(format!(
-                "{} did not advertise ACP session support",
-                self.id
-            )));
+        let mut capabilities = self.declared.clone();
+        if !response.agent_capabilities.load_session {
+            capabilities
+                .continuation
+                .remove(&ContinuationOperation::Resume);
         }
-        Ok(self.declared.clone())
+        Ok(capabilities)
     }
 
     pub(crate) fn command(
@@ -447,6 +426,75 @@ impl AcpDialect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::v1::schema::{AgentCapabilities, Implementation};
+
+    #[test]
+    fn built_in_dialects_require_v1_and_intersect_resume_with_load_session() {
+        for provider in AcpProvider::ALL {
+            let dialect = provider.dialect();
+            let mut initialized = InitializeResponse::new(ProtocolVersion::V1);
+            if provider == AcpProvider::Antigravity {
+                initialized =
+                    initialized.agent_info(Implementation::new("Antigravity ACP Server", "1.5.18"));
+            }
+            let capabilities = dialect.negotiate(&initialized).unwrap();
+            assert!(
+                !capabilities
+                    .continuation
+                    .contains(&ContinuationOperation::Resume)
+            );
+            assert_eq!(
+                capabilities.interactions,
+                BTreeSet::from([NativeInteraction::Approval, NativeInteraction::StepList])
+            );
+
+            let initialized =
+                initialized.agent_capabilities(AgentCapabilities::new().load_session(true));
+            let capabilities = dialect.negotiate(&initialized).unwrap();
+            assert!(
+                capabilities
+                    .continuation
+                    .contains(&ContinuationOperation::Resume)
+            );
+
+            for version in [0_u16, 2, 3] {
+                let mut unsupported = initialized.clone();
+                unsupported.protocol_version = ProtocolVersion::from(version);
+                assert!(matches!(
+                    dialect.negotiate(&unsupported),
+                    Err(HarnessError::Unsupported(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_requires_its_reported_identity_and_minimum_version() {
+        let dialect = AcpProvider::Antigravity.dialect();
+        let initialized = InitializeResponse::new(ProtocolVersion::V1);
+        assert!(matches!(
+            dialect.negotiate(&initialized),
+            Err(HarnessError::Unsupported(_))
+        ));
+
+        for (name, version) in [
+            ("antigravity acp server", "1.5.18"),
+            ("Antigravity ACP Server", "1.5.0"),
+            ("Antigravity ACP Server", "dev"),
+        ] {
+            let initialized = initialized
+                .clone()
+                .agent_info(Implementation::new(name, version));
+            assert!(matches!(
+                dialect.negotiate(&initialized),
+                Err(HarnessError::Unsupported(_))
+            ));
+        }
+
+        let initialized =
+            initialized.agent_info(Implementation::new("Antigravity ACP Server", "1.5.1"));
+        assert!(dialect.negotiate(&initialized).is_ok());
+    }
 
     #[test]
     fn global_system_keyrings_cannot_supply_an_ambient_account() {

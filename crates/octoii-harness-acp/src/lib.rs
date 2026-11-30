@@ -1,4 +1,4 @@
-//! ACP v2 over a local subprocess. The host authorizes the executable, profile,
+//! Stable ACP v1 over a local subprocess. The host authorizes the executable, profile,
 //! workspace, and approval resolutions. No client filesystem or terminal methods
 //! are advertised or served over ACP.
 mod dialect;
@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::v2::{ConnectionTo, InitializeOutcome, schema as acp};
+use agent_client_protocol::v1::{ConnectionTo, schema as acp};
 use agent_client_protocol::{Agent, ByteStreams, Client, Error, ErrorCode};
 use octoii_harness_core::{
     AccountStatus, CanonicalTurnEvent, ContinuationOperation, Control, ControlRequest,
     HarnessAdapter, HarnessCapabilities, HarnessConfiguration, HarnessControl, HarnessError,
     InteractionResolution, McpStdio, NativeInteraction, OpenSession, SessionContinuation,
-    StartTurn, TurnCorrelation,
+    StartTurn,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -27,9 +27,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::events::{ActiveTurn, SharedState, State, dispatch};
 use crate::session::Session;
-pub use dialect::{
-    AcpDialect, AcpOperations, AcpProvider, CustomAcpDialect, GOOGLE_GEMINI_ENVIRONMENT,
-};
+pub use dialect::{AcpDialect, AcpProvider, CustomAcpDialect, GOOGLE_GEMINI_ENVIRONMENT};
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,21 +42,11 @@ pub struct AcpLaunch {
     pub allowed_environment: BTreeMap<OsString, OsString>,
 }
 
-/// ACP v2 fork parameters for an already verified source on the same account.
-pub struct AcpFork {
-    pub source: acp::SessionId,
-    pub cwd: PathBuf,
-    pub configuration: HarnessConfiguration,
-    pub mcp_servers: Vec<McpStdio>,
-}
-
 /// A negotiated ACP process serving one live provider session and one turn at a time.
 pub struct AcpAdapter {
     connection: ConnectionTo<Agent>,
     capabilities: HarnessCapabilities,
     agent_info: Option<acp::Implementation>,
-    agent_capabilities: acp::SessionCapabilities,
-    operation_bounds: AcpOperations,
     cwd: PathBuf,
     state: SharedState,
     events: AsyncMutex<mpsc::Receiver<CanonicalTurnEvent>>,
@@ -119,7 +107,6 @@ impl AcpAdapter {
         let shutdown = Arc::new(Notify::new());
         let worker_shutdown = shutdown.clone();
         let worker_state = state.clone();
-        let operation_bounds = dialect.declared_operations();
         let task = tokio::spawn(async move {
             let update_state = worker_state.clone();
             let update_events = events.clone();
@@ -127,9 +114,6 @@ impl AcpAdapter {
             let approval_state = worker_state.clone();
             let approval_events = events.clone();
             let approval_shutdown = worker_shutdown.clone();
-            let question_state = worker_state.clone();
-            let question_events = events.clone();
-            let question_shutdown = worker_shutdown.clone();
             let steps = dialect
                 .declared_capabilities()
                 .interactions
@@ -138,20 +122,12 @@ impl AcpAdapter {
                 .declared_capabilities()
                 .interactions
                 .contains(&NativeInteraction::Approval);
-            let questions = dialect
-                .declared_capabilities()
-                .interactions
-                .contains(&NativeInteraction::Question);
-            let exploration = dialect
-                .declared_capabilities()
-                .interactions
-                .contains(&NativeInteraction::Exploration);
             let client = Client
-                .v2()
+                .v1()
                 .on_receive_notification(
-                    async move |notification: acp::UpdateSessionNotification, _| {
+                    async move |notification: acp::SessionNotification, _| {
                         dispatch(&update_state, &update_events, &update_shutdown, |state| {
-                            state.update(notification, &update_events, steps, exploration)
+                            state.update(notification, &update_events, steps)
                         })
                     },
                     agent_client_protocol::on_receive_notification!(),
@@ -170,23 +146,6 @@ impl AcpAdapter {
                         )?;
                         if let Some(pending) = pending {
                             connection.spawn(pending.observe(approval_state.clone()))?;
-                        }
-                        Ok(())
-                    },
-                    agent_client_protocol::on_receive_request!(),
-                )
-                .on_receive_request(
-                    async move |request: acp::CreateElicitationRequest,
-                                responder,
-                                connection: ConnectionTo<Agent>| {
-                        let pending = dispatch(
-                            &question_state,
-                            &question_events,
-                            &question_shutdown,
-                            |state| state.question(request, responder, &question_events, questions),
-                        )?;
-                        if let Some(pending) = pending {
-                            connection.spawn(pending.observe(question_state.clone()))?;
                         }
                         Ok(())
                     },
@@ -228,12 +187,7 @@ impl AcpAdapter {
         Ok(Self {
             connection,
             capabilities,
-            agent_info: Some(initialized.info),
-            agent_capabilities: initialized
-                .capabilities
-                .session
-                .expect("ACP session capability verified by negotiation"),
-            operation_bounds,
+            agent_info: initialized.agent_info,
             cwd,
             state,
             events: AsyncMutex::new(event_rx),
@@ -303,7 +257,11 @@ impl AcpAdapter {
             }
         };
 
-        let mcp_servers = self.mcp_servers(&request.mcp_servers)?;
+        let mcp_servers = request
+            .mcp_servers
+            .iter()
+            .map(mcp_stdio)
+            .collect::<Result<_, _>>()?;
         let mut session = match (existing, &request.continuation) {
             (Some(session), _) => session,
             (None, SessionContinuation::Create) => {
@@ -313,7 +271,11 @@ impl AcpAdapter {
                     .block_task()
                     .await
                     .map_err(request_error)?;
-                Session::new(response.session_id, cwd, response.config_options)?
+                Session::new(
+                    response.session_id,
+                    cwd,
+                    response.config_options.unwrap_or_default(),
+                )?
             }
             (None, SessionContinuation::Resume { provider_handle }) => {
                 if provider_handle.trim().is_empty()
@@ -330,13 +292,13 @@ impl AcpAdapter {
                 let response = self
                     .connection
                     .send_request(
-                        acp::ResumeSessionRequest::new(id.clone(), cwd.clone())
+                        acp::LoadSessionRequest::new(id.clone(), cwd.clone())
                             .mcp_servers(mcp_servers),
                     )
                     .block_task()
                     .await
                     .map_err(request_error)?;
-                Session::new(id, cwd, response.config_options)?
+                Session::new(id, cwd, response.config_options.unwrap_or_default())?
             }
         };
         session
@@ -345,158 +307,6 @@ impl AcpAdapter {
         let provider_handle = session.id.to_string();
         self.state.lock().expect("ACP state lock poisoned").session = Some(session);
         Ok(provider_handle)
-    }
-
-    pub fn supports_fork(&self) -> bool {
-        self.operation_bounds.fork && self.agent_capabilities.fork.is_some()
-    }
-
-    /// Allocate a distinct provider session from a verified source. Open a fresh adapter for it.
-    pub async fn fork_session(&self, fork: AcpFork) -> Result<String, HarnessError> {
-        let _operation = self.operations.lock().await;
-        if !self.supports_fork() {
-            return Err(HarnessError::Unsupported(
-                "ACP agent did not advertise session fork".into(),
-            ));
-        }
-        if fork.source.0.trim().is_empty() {
-            return Err(HarnessError::Protocol("ACP fork source is empty".into()));
-        }
-        {
-            let state = self.state.lock().expect("ACP state lock poisoned");
-            if state.closed || state.session.is_some() || state.active.is_some() {
-                return Err(HarnessError::Unavailable(
-                    "ACP fork requires a fresh open process".into(),
-                ));
-            }
-        }
-        let cwd = fork
-            .cwd
-            .canonicalize()
-            .map_err(|_| HarnessError::Unavailable("ACP workspace is inaccessible".into()))?;
-        if self.cwd != cwd || !cwd.is_dir() {
-            return Err(HarnessError::Unsupported(
-                "ACP fork cwd differs from the authorized launch workspace".into(),
-            ));
-        }
-        let mcp_servers = self.mcp_servers(&fork.mcp_servers)?;
-        let result = tokio::time::timeout(SESSION_TIMEOUT, async {
-            let response = self
-                .connection
-                .send_request(
-                    acp::ForkSessionRequest::new(fork.source.clone(), cwd.clone())
-                        .mcp_servers(mcp_servers),
-                )
-                .block_task()
-                .await
-                .map_err(request_error)?;
-            if response.session_id == fork.source {
-                return Err(HarnessError::Protocol(
-                    "ACP fork returned its source session handle".into(),
-                ));
-            }
-            let mut session =
-                Session::new(response.session_id, cwd.clone(), response.config_options)?;
-            let configuration = OpenSession {
-                cwd,
-                continuation: SessionContinuation::Create,
-                model: fork.configuration.model,
-                permission_mode: fork.configuration.permission_mode,
-                mcp_servers: Vec::new(),
-            };
-            session
-                .configure(&self.connection, &self.capabilities, &configuration)
-                .await?;
-            let provider_handle = session.id.to_string();
-            self.state.lock().expect("ACP state lock poisoned").session = Some(session);
-            Ok(provider_handle)
-        })
-        .await;
-        match result {
-            Ok(result) => result,
-            Err(_) => {
-                self.stop().await;
-                Err(HarnessError::Unknown("ACP fork request timed out".into()))
-            }
-        }
-    }
-
-    /// Cancel a tool call whose own capabilities advertise cancellation in this turn.
-    pub async fn cancel_tool_call(
-        &self,
-        correlation: &TurnCorrelation,
-        id: acp::ToolCallId,
-    ) -> Result<(), HarnessError> {
-        self.cancel_item(
-            correlation,
-            |turn| self.operation_bounds.cancel_tool_call && turn.can_cancel_tool(&id),
-            acp::CancelToolCallRequest::new(correlation.provider_handle.as_str(), id.clone()),
-        )
-        .await
-    }
-
-    /// Cancel an agent-owned terminal whose capabilities advertise cancellation in this turn.
-    pub async fn cancel_terminal(
-        &self,
-        correlation: &TurnCorrelation,
-        id: acp::TerminalId,
-    ) -> Result<(), HarnessError> {
-        self.cancel_item(
-            correlation,
-            |turn| self.operation_bounds.cancel_terminal && turn.can_cancel_terminal(&id),
-            acp::CancelTerminalRequest::new(correlation.provider_handle.as_str(), id.clone()),
-        )
-        .await
-    }
-
-    async fn cancel_item<R: agent_client_protocol::JsonRpcRequest>(
-        &self,
-        correlation: &TurnCorrelation,
-        cancellable: impl FnOnce(&ActiveTurn) -> bool,
-        request: R,
-    ) -> Result<(), HarnessError>
-    where
-        R::Response: Send,
-    {
-        let _operation = self.operations.lock().await;
-        let request = {
-            let state = self.state.lock().expect("ACP state lock poisoned");
-            let turn = state
-                .active
-                .as_ref()
-                .filter(|turn| &turn.correlation == correlation)
-                .ok_or_else(|| {
-                    HarnessError::Unavailable("ACP cancellation belongs to another turn".into())
-                })?;
-            if !cancellable(turn) {
-                return Err(HarnessError::Unsupported(
-                    "ACP item is not cancellable".into(),
-                ));
-            }
-            self.connection.send_request(request).block_task()
-        };
-        tokio::time::timeout(SESSION_TIMEOUT, request)
-            .await
-            .map_err(|_| {
-                HarnessError::Unknown("ACP item cancellation acknowledgement timed out".into())
-            })?
-            .map_err(request_error)?;
-        Ok(())
-    }
-
-    fn mcp_servers(&self, servers: &[McpStdio]) -> Result<Vec<acp::McpServer>, HarnessError> {
-        if !servers.is_empty()
-            && !self
-                .agent_capabilities
-                .mcp
-                .as_ref()
-                .is_some_and(|mcp| mcp.stdio.is_some())
-        {
-            return Err(HarnessError::Unsupported(
-                "ACP agent did not advertise stdio MCP support".into(),
-            ));
-        }
-        servers.iter().map(mcp_stdio).collect()
     }
 
     async fn stop(&self) {
@@ -556,19 +366,12 @@ impl HarnessAdapter for AcpAdapter {
             .as_ref()
             .filter(|session| session.id.0.as_ref() == request.correlation.provider_handle.as_str())
             .ok_or_else(|| HarnessError::Unavailable("ACP turn has no matching session".into()))?;
-        let idempotency_key = acp::IdempotencyKey::new(
-            request.correlation.logical_turn_id.as_str(),
-        )
-        .map_err(|_| {
-            HarnessError::Protocol("ACP turn correlation is not a valid idempotency key".into())
-        })?;
         let prompt = acp::PromptRequest::new(
             session.id.clone(),
             vec![acp::ContentBlock::Text(acp::TextContent::new(
                 request.prompt,
             ))],
-        )
-        .idempotency_key(idempotency_key);
+        );
         let events = self
             .event_source
             .upgrade()
@@ -616,22 +419,25 @@ impl HarnessAdapter for AcpAdapter {
                     .controls
                     .contains(&HarnessControl::Interrupt) =>
             {
-                let state = self.state.lock().expect("ACP state lock poisoned");
+                let mut state = self.state.lock().expect("ACP state lock poisoned");
                 if state.active.as_ref().map(|turn| &turn.correlation) != Some(&request.correlation)
                 {
                     return Err(HarnessError::Unavailable(
                         "ACP interrupt belongs to another turn".into(),
                     ));
                 }
-                self.connection
-                    .send_notification(acp::CancelSessionNotification::new(
+                let delivered = self
+                    .connection
+                    .send_notification(acp::CancelNotification::new(
                         request.correlation.provider_handle,
                     ))
                     .map_err(|_| {
                         HarnessError::Unknown(
                             "ACP interrupt delivery could not be confirmed".into(),
                         )
-                    })
+                    });
+                state.cancel_turn_permissions();
+                delivered
             }
             Control::Stop if self.capabilities.controls.contains(&HarnessControl::Stop) => {
                 {
@@ -717,47 +523,22 @@ async fn initialize(
     ),
     HarnessError,
 > {
-    let mut advertised = acp::ClientCapabilities::new();
-    if dialect
-        .declared_capabilities()
-        .interactions
-        .contains(&NativeInteraction::Question)
-    {
-        advertised = advertised.elicitation(
-            acp::ElicitationCapabilities::new().form(acp::ElicitationFormCapabilities::new()),
-        );
-    }
-    let outcome = connection
-        .send_initialize(
-            acp::InitializeRequest::new(
-                ProtocolVersion::V2,
-                acp::Implementation::new("octoii-harness", env!("CARGO_PKG_VERSION")),
-            )
-            .capabilities(advertised),
+    let initialized = connection
+        .send_request(
+            acp::InitializeRequest::new(ProtocolVersion::V1).client_info(acp::Implementation::new(
+                "octoii-harness",
+                env!("CARGO_PKG_VERSION"),
+            )),
         )
         .block_task()
         .await
         .map_err(|error| {
-            if error.code == ErrorCode::INVALID_REQUEST || error.code.value() == -32022 {
-                HarnessError::Unsupported("ACP agent did not negotiate protocol v2".into())
+            if error.code == ErrorCode::INVALID_REQUEST {
+                HarnessError::Unsupported("ACP initialization requires protocol 1".into())
             } else {
                 request_error(error)
             }
         })?;
-    let initialized = match outcome {
-        InitializeOutcome::Initialized(response) => *response,
-        InitializeOutcome::LowerVersion(mismatch) => {
-            return Err(HarnessError::Unsupported(format!(
-                "{}: {mismatch}",
-                dialect.id()
-            )));
-        }
-        _ => {
-            return Err(HarnessError::Unsupported(
-                "unrecognized ACP initialization outcome".into(),
-            ));
-        }
-    };
     let capabilities = dialect.negotiate(&initialized)?;
     Ok((connection, capabilities, initialized))
 }
@@ -802,7 +583,7 @@ fn request_error(error: Error) -> HarnessError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_harness_core::TurnEventKind;
+    use octoii_harness_core::{TurnCorrelation, TurnEventKind};
     use semver::VersionReq;
     use serde_json::json;
     use std::collections::BTreeSet;
@@ -826,20 +607,24 @@ def reply(id, **result):
 def update(session, **update):
     send(method="session/update", params={"sessionId": session, "update": update})
 
-def state(state, **details):
-    update(session, sessionUpdate="state_update", state=state, **details)
-
 def options():
     return [
-        {"configId":"model","name":"Model","category":"model","type":"select","currentValue":model,
+        {"id":"model","name":"Model","category":"model","type":"select","currentValue":model,
          "options":[{"value":v,"name":v} for v in ["base","next"]]},
-        {"configId":"mode","name":"Mode","category":"mode","type":"select","currentValue":mode,
+        {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":mode,
          "options":[{"value":v,"name":v} for v in ["ask","plan","unsupported"]]},
     ]
 
+def permission(id, session):
+    send(id=id, method="session/request_permission", params={
+        "sessionId":session, "toolCall":{"toolCallId":"tool-1","title":"Check"},
+        "options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"},
+                   {"optionId":"reject","name":"Reject once","kind":"reject_once"}],
+    })
+
 assert os.environ["HOME"] == os.environ["XDG_DATA_HOME"]
 assert os.environ["ACP_MOCK_KEY"] == "instance-scoped"
-assert os.environ["NO_PROXY"].find("127.0.0.1") >= 0
+assert "127.0.0.1" in os.environ["NO_PROXY"]
 
 for line in sys.stdin:
     message = json.loads(line)
@@ -847,35 +632,29 @@ for line in sys.stdin:
     method = message.get("method")
     params = message.get("params", {})
     if method == "initialize":
-        assert params["protocolVersion"] == 2
-        assert params["capabilities"]["elicitation"] == {"form":{}}
-        if scenario == "bad-protocol":
-            reply(id, protocolVersion=1, agentCapabilities={},
-                  agentInfo={"name":"Mock ACP", "version": "1.5.1"})
-        else:
-            version = "1.5.0" if scenario == "bad-version" else "1.5.1"
-            session_caps = {"mcp":{"stdio":{}}}
-            if scenario in ("fork", "bad-fork"):
-                session_caps["fork"] = {}
-            caps = {} if scenario == "no-session" else {"session":session_caps}
-            reply(id, protocolVersion=2, capabilities=caps, info={"name":"Mock ACP","version":version})
+        assert params["protocolVersion"] == 1
+        client = params.get("clientCapabilities", {})
+        assert not client.get("terminal")
+        assert not any(client.get("fs", {}).values())
+        assert "elicitation" not in client
+        version = "1.5.0" if scenario == "bad-version" else "1.5.1"
+        wire = {"version-zero":0, "unexpected-protocol":37}.get(scenario, 1)
+        reply(id, protocolVersion=wire, agentCapabilities={"loadSession": scenario != "no-load"},
+              agentInfo={"name":"Mock ACP","version":version})
     elif method == "session/new":
         if scenario == "events":
             assert params["mcpServers"] == [{
-                "type":"stdio", "name":"octoii", "command":os.path.join(params["cwd"], "mock-octoii"),
+                "name":"octoii", "command":os.path.join(params["cwd"], "mock-octoii"),
                 "args":["mcp","stdio"], "env":[{"name":"OCTOII_TICKET","value":"test-ticket"}],
             }]
         if scenario == "auth":
             send(id=id, error={"code":-32000,"message":"sign in"})
         else:
             reply(id, sessionId=session, configOptions=options())
-    elif method == "session/resume":
+    elif method == "session/load":
         assert scenario == "resume" and params["sessionId"] == session
+        update(session, sessionUpdate="agent_message_chunk", content={"type":"text","text":"old history"})
         reply(id, configOptions=options())
-    elif method == "session/fork":
-        assert params["sessionId"] == session
-        handle = "fork-1" if scenario == "fork" else session
-        reply(id, sessionId=handle, configOptions=options())
     elif method == "session/set_config_option":
         assert params["sessionId"] == session
         if params["configId"] == "mode":
@@ -887,74 +666,48 @@ for line in sys.stdin:
         reply(id, configOptions=options())
     elif method == "session/prompt":
         assert params["sessionId"] == session
-        assert params["idempotencyKey"] == "turn-1"
         assert params["prompt"] == [{"type":"text","text":"hello"}]
         prompt_id = id
         if scenario == "drop":
             sys.exit(0)
-        state("idle", stopReason="end_turn")
-        state("running")
-        if scenario != "late-ack":
-            reply(id, messageId="user-1")
-        update(session, sessionUpdate="user_message", messageId="user-1")
         if scenario == "overflow":
-            for i in range(1200):
-                update(session, sessionUpdate="agent_message_chunk", messageId="stream-1",
-                       content={"type":"text","text":"fragment"})
-            state("idle", stopReason="end_turn")
-        elif scenario == "late-ack":
-            update(session, sessionUpdate="agent_message_chunk", messageId="stream-1",
-                   content={"type":"text","text":"message before ack"})
-            state("idle", stopReason="end_turn")
-            reply(id, messageId="user-1")
-        elif scenario == "ack-only":
-            sys.exit(0)
+            for _ in range(1200):
+                update(session, sessionUpdate="agent_message_chunk", content={"type":"text","text":"fragment"})
+            reply(id, stopReason="end_turn")
+        elif scenario in ("stream", "resume", "partial-drop"):
+            update(session, sessionUpdate="agent_message_chunk", content={"type":"text","text":"fresh chunk"})
+            if scenario == "partial-drop":
+                sys.exit(0)
+            reply(id, stopReason="end_turn")
+        elif scenario == "cancel-with-permission":
+            permission("cancel-1", session)
         elif scenario == "withdraw":
-            send(id="withdraw-1", method="elicitation/create", params={
-                "mode":"form", "sessionId":session, "message":"Temporary input",
-                "requestedSchema":{"type":"object","properties":{}},
-            })
-            send(method="$/cancel_request", params={"requestId":"withdraw-1"})
+            permission("withdraw-1", session)
+            reply(id, stopReason="cancelled")
         elif scenario == "events":
             assert mode == "plan" and model == "next"
-            update("another-session", sessionUpdate="agent_message_chunk", messageId="agent-1", content={"type":"text","text":"wrong"})
-            update(session, sessionUpdate="agent_message_chunk", messageId="agent-1", content={"type":"text","text":"hello"})
-            update(session, sessionUpdate="agent_message", messageId="agent-1", content=[{"type":"text","text":"hello"}])
-            update(session, sessionUpdate="agent_thought_chunk", messageId="thought-1", content={"type":"text","text":"thinking"})
-            update(session, sessionUpdate="plan_update", plan={"type":"items","planId":"plan-1",
-                   "entries":[{"content":"check","priority":"high","status":"pending"}]})
-            update(session, sessionUpdate="subagent_update", sessionId="child-1", title="Explore")
-            update(session, sessionUpdate="tool_call_update", toolCallId="tool-1", name="Check", rawInput={"key":"value"},
-                   capabilities={"cancel":{}})
-            update(session, sessionUpdate="terminal_update", terminalId="terminal-1", capabilities={"cancel":{}})
-            send(id=77, method="session/request_permission", params={
-                "sessionId":session, "title":"Check",
-                "subject":{"type":"tool_call", "toolCall":{"toolCallId":"tool-1"}},
-                "options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"},
-                           {"optionId":"reject","name":"Reject once","kind":"reject_once"}],
-            })
+            update("another-session", sessionUpdate="agent_message_chunk", content={"type":"text","text":"wrong"})
+            update(session, sessionUpdate="agent_message_chunk", content={"type":"text","text":"hello"})
+            update(session, sessionUpdate="agent_thought_chunk", content={"type":"text","text":"thinking"})
+            update(session, sessionUpdate="plan",
+                   entries=[{"content":"check","priority":"high","status":"pending"}])
+            update(session, sessionUpdate="tool_call", toolCallId="tool-1", title="Check",
+                   rawInput={"key":"value"})
+            permission(77, session)
     elif method == "session/cancel":
-        assert scenario == "cancel" and params["sessionId"] == session
-        state("idle", stopReason="cancelled")
-    elif method == "tool_call/cancel":
-        assert params == {"sessionId": session, "toolCallId": "tool-1"}
-        reply(id)
-    elif method == "terminal/cancel":
-        assert params == {"sessionId": session, "terminalId": "terminal-1"}
-        reply(id)
+        assert scenario in ("cancel", "cancel-with-permission") and params["sessionId"] == session
+        if scenario == "cancel":
+            reply(prompt_id, stopReason="cancelled")
     elif id == 77:
         assert message["result"] == {"outcome":{"outcome":"selected","optionId":"reject"}}
         update(session, sessionUpdate="tool_call_update", toolCallId="tool-1", status="completed", rawOutput="ok")
-        send(id="ask-1", method="elicitation/create", params={
-            "mode":"form", "sessionId":session, "message":"Choose",
-            "requestedSchema":{"type":"object","required":["choice"],"properties":{"choice":{"type":"string"}}},
-        })
-    elif id == "ask-1":
-        assert message["result"] == {"action":"accept","content":{"choice":"yes"}}
-        state("idle", stopReason="end_turn")
+        reply(prompt_id, stopReason="end_turn")
+    elif id == "cancel-1":
+        assert scenario == "cancel-with-permission"
+        assert message["result"] == {"outcome":{"outcome":"cancelled"}}
+        reply(prompt_id, stopReason="cancelled")
     elif id == "withdraw-1":
-        assert message["result"] == {"action":"cancel"}
-        state("idle", stopReason="end_turn")
+        assert message["result"] == {"outcome":{"outcome":"cancelled"}}
     else:
         raise AssertionError(method)
 "#;
@@ -965,13 +718,8 @@ for line in sys.stdin:
             executable: "python3".into(),
             argv: ["-u", "-c", MOCK, scenario].map(OsString::from).to_vec(),
             supported_versions: VersionReq::parse(">=1.5.1").unwrap(),
-            protocol_versions: BTreeSet::from([2]),
+            protocol_versions: vec![1],
             required_environment: BTreeSet::from(["ACP_MOCK_KEY".into()]),
-            operations: AcpOperations {
-                fork: true,
-                cancel_tool_call: true,
-                cancel_terminal: true,
-            },
             capabilities: HarnessCapabilities {
                 permission_modes: ["ask".into(), "plan".into()].into(),
                 controls: [HarnessControl::Interrupt, HarnessControl::Stop].into(),
@@ -981,13 +729,7 @@ for line in sys.stdin:
                     ContinuationOperation::SwitchModel,
                 ]
                 .into(),
-                interactions: [
-                    NativeInteraction::Approval,
-                    NativeInteraction::StepList,
-                    NativeInteraction::Question,
-                    NativeInteraction::Exploration,
-                ]
-                .into(),
+                interactions: [NativeInteraction::Approval, NativeInteraction::StepList].into(),
             },
         })
         .unwrap()
@@ -1084,12 +826,8 @@ for line in sys.stdin:
                 text: "thinking".into(),
             },
             TurnEventKind::StepList {
-                request_id: "plan-1".into(),
-                payload: json!({"type":"items","planId":"plan-1","entries":[{"content":"check","priority":"high","status":"pending"}]}),
-            },
-            TurnEventKind::Exploration {
-                request_id: "child-1".into(),
-                payload: json!({"sessionId":"child-1","title":"Explore"}),
+                request_id: "turn-1".into(),
+                payload: json!({"entries":[{"content":"check","priority":"high","status":"pending"}]}),
             },
             TurnEventKind::ToolCall {
                 request_id: "tool-1".into(),
@@ -1101,23 +839,6 @@ for line in sys.stdin:
             assert_eq!(event.correlation, correlation);
             assert_eq!(event.kind, expected);
         }
-        assert!(
-            matches!(next(&adapter).await.kind, TurnEventKind::ToolUpdate { request_id, .. } if request_id == "terminal:terminal-1")
-        );
-        adapter
-            .cancel_tool_call(&correlation, acp::ToolCallId::new("tool-1"))
-            .await
-            .unwrap();
-        adapter
-            .cancel_terminal(&correlation, acp::TerminalId::new("terminal-1"))
-            .await
-            .unwrap();
-        assert!(matches!(
-            adapter
-                .cancel_tool_call(&correlation, acp::ToolCallId::new("unannounced"))
-                .await,
-            Err(HarnessError::Unsupported(_))
-        ));
         let approval = next(&adapter).await;
         assert_eq!(approval.correlation, correlation);
         let TurnEventKind::Approval { request_id, .. } = approval.kind else {
@@ -1146,19 +867,6 @@ for line in sys.stdin:
             next(&adapter).await.kind,
             TurnEventKind::ToolUpdate { .. }
         ));
-        let question = next(&adapter).await;
-        let TurnEventKind::Question { request_id, .. } = question.kind else {
-            panic!("missing question")
-        };
-        assert_eq!(request_id, "\"ask-1\"/2");
-        adapter
-            .resolve_interaction(InteractionResolution {
-                correlation: correlation.clone(),
-                request_id,
-                response: json!({"approved":true,"answer":"yes"}),
-            })
-            .await
-            .unwrap();
         assert_eq!(next(&adapter).await.kind, TurnEventKind::Completed);
         adapter
             .control(ControlRequest {
@@ -1172,7 +880,7 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn rejects_wrong_versions_and_missing_credentials() {
-        for scenario in ["bad-protocol", "bad-version", "no-session"] {
+        for scenario in ["version-zero", "unexpected-protocol", "bad-version"] {
             let root = workspace();
             let result =
                 AcpAdapter::launch(mock_dialect(scenario), launch_inputs(root.path())).await;
@@ -1202,7 +910,7 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn resume_uses_canonical_handle() {
+    async fn load_requires_capability_and_does_not_replay_history_into_live_turn() {
         let root = workspace();
         let adapter = AcpAdapter::launch(mock_dialect("resume"), launch_inputs(root.path()))
             .await
@@ -1217,12 +925,29 @@ for line in sys.stdin:
         request.continuation = SessionContinuation::Resume {
             provider_handle: "session-1".into(),
         };
-        assert_eq!(adapter.open_session(request).await.unwrap(), "session-1");
+        let no_load = AcpAdapter::launch(mock_dialect("no-load"), launch_inputs(root.path()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            no_load.open_session(request.clone()).await,
+            Err(HarnessError::Unsupported(_))
+        ));
+
+        let handle = adapter.open_session(request).await.unwrap();
+        assert_eq!(handle, "session-1");
+        adapter.start_turn(turn(&handle)).await.unwrap();
+        assert_eq!(
+            next(&adapter).await.kind,
+            TurnEventKind::TextDelta {
+                text: "fresh chunk".into()
+            }
+        );
+        assert_eq!(next(&adapter).await.kind, TurnEventKind::Completed);
     }
 
     #[tokio::test]
     async fn cancellation_and_ambiguous_delivery_have_distinct_terminal_events() {
-        for scenario in ["cancel", "drop", "ack-only"] {
+        for scenario in ["cancel", "cancel-with-permission", "drop", "partial-drop"] {
             let root = workspace();
             let adapter = AcpAdapter::launch(mock_dialect(scenario), launch_inputs(root.path()))
                 .await
@@ -1231,7 +956,13 @@ for line in sys.stdin:
             let request = turn(&handle);
             let correlation = request.correlation.clone();
             adapter.start_turn(request).await.unwrap();
-            if scenario == "cancel" {
+            if scenario == "cancel-with-permission" {
+                assert!(matches!(
+                    next(&adapter).await.kind,
+                    TurnEventKind::Approval { .. }
+                ));
+            }
+            if scenario.starts_with("cancel") {
                 let mut wrong = correlation.clone();
                 wrong.logical_turn_id = "another-turn".into();
                 assert!(matches!(
@@ -1251,9 +982,17 @@ for line in sys.stdin:
                     .await
                     .unwrap();
             }
+            if scenario == "partial-drop" {
+                assert_eq!(
+                    next(&adapter).await.kind,
+                    TurnEventKind::TextDelta {
+                        text: "fresh chunk".into()
+                    }
+                );
+            }
             let event = next(&adapter).await;
             assert_eq!(event.correlation, correlation);
-            if scenario == "cancel" {
+            if scenario.starts_with("cancel") {
                 assert_eq!(event.kind, TurnEventKind::Cancelled);
             } else {
                 assert!(matches!(event.kind, TurnEventKind::Unknown { .. }));
@@ -1287,9 +1026,9 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn acknowledgement_and_idle_may_arrive_in_either_order() {
+    async fn streams_updates_before_the_prompt_stop_reason() {
         let root = workspace();
-        let adapter = AcpAdapter::launch(mock_dialect("late-ack"), launch_inputs(root.path()))
+        let adapter = AcpAdapter::launch(mock_dialect("stream"), launch_inputs(root.path()))
             .await
             .unwrap();
         let handle = adapter.open_session(session(root.path())).await.unwrap();
@@ -1297,31 +1036,31 @@ for line in sys.stdin:
         assert_eq!(
             next(&adapter).await.kind,
             TurnEventKind::TextDelta {
-                text: "message before ack".into()
+                text: "fresh chunk".into()
             }
         );
         assert_eq!(next(&adapter).await.kind, TurnEventKind::Completed);
     }
 
     #[tokio::test]
-    async fn provider_withdrawal_cancels_its_pending_question_without_user_input() {
+    async fn prompt_cancellation_retires_pending_permission() {
         let root = workspace();
         let adapter = AcpAdapter::launch(mock_dialect("withdraw"), launch_inputs(root.path()))
             .await
             .unwrap();
         let handle = adapter.open_session(session(root.path())).await.unwrap();
         adapter.start_turn(turn(&handle)).await.unwrap();
-        let question = next(&adapter).await;
-        let TurnEventKind::Question { request_id, .. } = question.kind else {
-            panic!("missing question")
+        let approval = next(&adapter).await;
+        let TurnEventKind::Approval { request_id, .. } = approval.kind else {
+            panic!("missing approval")
         };
-        assert_eq!(next(&adapter).await.kind, TurnEventKind::Completed);
+        assert_eq!(next(&adapter).await.kind, TurnEventKind::Cancelled);
         assert!(matches!(
             adapter
                 .resolve_interaction(InteractionResolution {
-                    correlation: question.correlation,
+                    correlation: approval.correlation,
                     request_id,
-                    response: json!({"approved":true,"answer":null}),
+                    response: json!({"approved":true}),
                 })
                 .await,
             Err(HarnessError::Unavailable(_))
@@ -1329,43 +1068,34 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn fork_requires_advertisement_and_a_distinct_handle() {
-        for scenario in ["fork", "bad-fork", "resume"] {
-            let root = workspace();
-            let adapter = AcpAdapter::launch(mock_dialect(scenario), launch_inputs(root.path()))
-                .await
-                .unwrap();
-            let result = adapter
-                .fork_session(AcpFork {
-                    source: acp::SessionId::new("session-1"),
-                    cwd: root.path().to_owned(),
-                    configuration: HarnessConfiguration::default(),
-                    mcp_servers: Vec::new(),
-                })
-                .await;
-            match scenario {
-                "fork" => assert_eq!(result.unwrap(), "fork-1"),
-                "bad-fork" => assert!(matches!(result, Err(HarnessError::Protocol(_)))),
-                _ => assert!(matches!(result, Err(HarnessError::Unsupported(_)))),
-            }
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires the installed AGY 1.5.18 binary"]
-    async fn installed_agy_rejects_pure_v2_without_retry() {
+    #[ignore = "requires the installed AGY binary"]
+    async fn installed_agy_negotiates_stable_protocol() {
         let root = workspace();
-        let result = AcpAdapter::launch(
+        let adapter = AcpAdapter::launch(
             AcpProvider::Antigravity.dialect(),
-            launch_inputs(root.path()),
+            AcpLaunch {
+                allowed_environment: BTreeMap::new(),
+                ..launch_inputs(root.path())
+            },
         )
-        .await;
-        let Err(HarnessError::Unsupported(message)) = result else {
-            panic!("installed AGY 1.5.18 should be rejected after selecting ACP 1");
-        };
+        .await
+        .unwrap();
+        let identity = adapter.agent_info().expect("reported ACP server identity");
+        assert_eq!(identity.name, "Antigravity ACP Server");
         assert!(
-            message.contains("requested ACP protocol version 2 but peer selected 1"),
-            "{message}"
+            VersionReq::parse(">=1.5.1")
+                .unwrap()
+                .matches(&semver::Version::parse(&identity.version).unwrap())
+        );
+        assert!(
+            adapter
+                .capabilities()
+                .continuation
+                .contains(&ContinuationOperation::Resume)
+        );
+        println!(
+            "{} {} accepted ACP protocol 1; session/load advertised",
+            identity.name, identity.version
         );
     }
 }

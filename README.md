@@ -7,7 +7,7 @@ credential storage, durable dispatch, tool access and approval decisions.
 | Crate | Role |
 | --- | --- |
 | `octoii-harness-core` | Adapter contract, capability negotiation, continuation planning, canonical turn events and launch environment |
-| `octoii-harness-acp` | Agent Client Protocol client and executable dialects |
+| `octoii-harness-acp` | Stable ACP v1 client and executable dialects |
 | `octoii-harness-codex` | Codex app-server stdio adapter |
 | `octoii-harness-claude` | Claude Code stream JSON adapter |
 | `octoii-harness-plugin` | Manifest-defined ACP executables |

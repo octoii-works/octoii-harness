@@ -1,8 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol::schema::MaybeUndefined;
-use agent_client_protocol::v2::{Responder, schema as acp};
+use agent_client_protocol::v1::{Responder, schema as acp};
 use agent_client_protocol::{Error, ErrorCode, RequestCancellation};
 use octoii_harness_core::{
     CanonicalTurnEvent, HarnessError, InteractionResolution, TurnCorrelation, TurnEventKind,
@@ -22,78 +21,27 @@ pub(crate) struct State {
     pub(crate) closed: bool,
     pub(crate) active: Option<ActiveTurn>,
     pub(crate) terminal: Option<CanonicalTurnEvent>,
-    pending: BTreeMap<String, Pending>,
-    background: Background,
+    pending: BTreeMap<String, PendingPermission>,
     request_sequence: u64,
 }
 
 pub(crate) struct ActiveTurn {
     pub(crate) correlation: TurnCorrelation,
-    started: bool,
-    acknowledgement: Option<acp::MessageId>,
-    user_message: Option<acp::MessageId>,
-    idle_outcome: Option<TurnEventKind>,
-    text: MessageStream,
-    thoughts: MessageStream,
-    tools: HashMap<acp::ToolCallId, Item>,
-    terminals: HashMap<acp::TerminalId, Item>,
+    phase: TurnPhase,
+    text_bytes: usize,
+    thought_bytes: usize,
 }
 
-#[derive(Default)]
-struct Item {
-    cancellable: bool,
-    finished: bool,
+#[derive(PartialEq, Eq)]
+enum TurnPhase {
+    Prompting,
+    Cancelling,
 }
 
-#[derive(Default)]
-struct Background {
-    tools: HashSet<acp::ToolCallId>,
-    terminals: HashSet<acp::TerminalId>,
-    subagents: HashSet<acp::SessionId>,
-}
-
-impl Background {
-    fn replace(&mut self, work: Vec<acp::BackgroundWork>) {
-        *self = Self::default();
-        for entry in work {
-            match entry {
-                acp::BackgroundWork::ToolCall(tool) => {
-                    self.tools.insert(tool.tool_call_id);
-                }
-                acp::BackgroundWork::Terminal(terminal) => {
-                    self.terminals.insert(terminal.terminal_id);
-                }
-                acp::BackgroundWork::Subagent(subagent) => {
-                    self.subagents.insert(subagent.session_id);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn contains(&self, update: &acp::SessionUpdate) -> bool {
-        match update {
-            acp::SessionUpdate::ToolCallUpdate(update) => self.tools.contains(&update.tool_call_id),
-            acp::SessionUpdate::ToolCallContentChunk(update) => {
-                self.tools.contains(&update.tool_call_id)
-            }
-            acp::SessionUpdate::TerminalUpdate(update) => {
-                self.terminals.contains(&update.terminal_id)
-            }
-            acp::SessionUpdate::TerminalOutputChunk(update) => {
-                self.terminals.contains(&update.terminal_id)
-            }
-            acp::SessionUpdate::SubagentUpdate(update) => {
-                self.subagents.contains(&update.session_id)
-            }
-            _ => false,
-        }
-    }
-}
-
-struct Pending {
-    interaction: PendingInteraction,
-    _resolution: oneshot::Sender<()>,
+struct PendingPermission {
+    responder: Responder<acp::RequestPermissionResponse>,
+    options: Vec<acp::PermissionOption>,
+    _resolved: oneshot::Sender<()>,
 }
 
 pub(crate) struct WatchCancellation {
@@ -108,7 +56,7 @@ impl WatchCancellation {
             () = self.cancellation.cancelled() => {
                 let mut state = state.lock().expect("ACP state lock poisoned");
                 if let Some(pending) = state.pending.remove(&self.id) {
-                    pending.interaction.cancel();
+                    pending.cancel();
                 }
             }
             _ = self.resolution => {}
@@ -117,28 +65,17 @@ impl WatchCancellation {
     }
 }
 
-enum PendingInteraction {
-    Approval {
-        responder: Responder<acp::RequestPermissionResponse>,
-        options: Vec<acp::PermissionOption>,
-    },
-    Question {
-        responder: Responder<acp::CreateElicitationResponse>,
-        schema: acp::ElicitationSchema,
-    },
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PermissionDecision {
+    Host(HostPermission),
+    Explicit(PermissionResolution),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostPermission {
     approved: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostQuestion {
-    approved: bool,
-    answer: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -152,14 +89,9 @@ impl ActiveTurn {
     pub(crate) fn new(correlation: TurnCorrelation) -> Self {
         Self {
             correlation,
-            started: false,
-            acknowledgement: None,
-            user_message: None,
-            idle_outcome: None,
-            text: MessageStream::default(),
-            thoughts: MessageStream::default(),
-            tools: HashMap::new(),
-            terminals: HashMap::new(),
+            phase: TurnPhase::Prompting,
+            text_bytes: 0,
+            thought_bytes: 0,
         }
     }
 
@@ -167,79 +99,73 @@ impl ActiveTurn {
         self.correlation.provider_handle == session_id.0.as_ref()
     }
 
-    pub(crate) fn can_cancel_tool(&self, id: &acp::ToolCallId) -> bool {
-        self.idle_outcome.is_none() && self.tools.get(id).is_some_and(Item::can_cancel)
-    }
-
-    pub(crate) fn can_cancel_terminal(&self, id: &acp::TerminalId) -> bool {
-        self.idle_outcome.is_none() && self.terminals.get(id).is_some_and(Item::can_cancel)
-    }
-}
-
-impl Item {
-    fn can_cancel(&self) -> bool {
-        self.cancellable && !self.finished
+    fn update(
+        &mut self,
+        update: acp::SessionUpdate,
+        events: &mpsc::Sender<CanonicalTurnEvent>,
+        project_steps: bool,
+    ) -> agent_client_protocol::Result<()> {
+        let kind = match update {
+            acp::SessionUpdate::AgentMessageChunk(chunk) => {
+                text_fragment(chunk, &mut self.text_bytes)?
+                    .map(|text| TurnEventKind::TextDelta { text })
+            }
+            acp::SessionUpdate::AgentThoughtChunk(chunk) => {
+                text_fragment(chunk, &mut self.thought_bytes)?
+                    .map(|text| TurnEventKind::ThoughtDelta { text })
+            }
+            acp::SessionUpdate::ToolCall(call) => {
+                let request_id = call.tool_call_id.to_string();
+                send_event(
+                    events,
+                    self.correlation.clone(),
+                    TurnEventKind::ToolCall {
+                        request_id: request_id.clone(),
+                        name: call.name.unwrap_or(call.title),
+                        input: call.raw_input.unwrap_or(Value::Null),
+                    },
+                )?;
+                let status = (call.status != acp::ToolCallStatus::Pending).then_some(call.status);
+                let content = (!call.content.is_empty()).then_some(call.content);
+                tool_update(request_id, status, call.raw_output, content)?
+            }
+            acp::SessionUpdate::ToolCallUpdate(update) => tool_update(
+                update.tool_call_id.to_string(),
+                update.fields.status,
+                update.fields.raw_output,
+                update.fields.content,
+            )?,
+            acp::SessionUpdate::Plan(plan) if project_steps => Some(TurnEventKind::StepList {
+                request_id: self.correlation.logical_turn_id.clone(),
+                payload: wire_value(&plan)?,
+            }),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            send_event(events, self.correlation.clone(), kind)?;
+        }
+        Ok(())
     }
 }
 
 impl State {
     pub(crate) fn update(
         &mut self,
-        notification: acp::UpdateSessionNotification,
+        notification: acp::SessionNotification,
         events: &mpsc::Sender<CanonicalTurnEvent>,
         project_steps: bool,
-        project_exploration: bool,
     ) -> agent_client_protocol::Result<()> {
         if let Some(session) = &mut self.session
             && session.id == notification.session_id
         {
             session.update_config(&notification.update);
         }
-        let Some(turn) = self
+        if let Some(turn) = self
             .active
             .as_mut()
             .filter(|turn| turn.belongs_to(&notification.session_id))
-        else {
-            return Ok(());
-        };
-        if turn.idle_outcome.is_some() {
-            return Ok(());
-        }
-        match notification.update {
-            acp::SessionUpdate::StateUpdate(
-                acp::StateUpdate::Running(_) | acp::StateUpdate::RequiresAction(_),
-            ) => {
-                turn.started = true;
-            }
-            acp::SessionUpdate::StateUpdate(acp::StateUpdate::Idle(idle)) if turn.started => {
-                if let Some(background) = idle.background {
-                    self.background.replace(background);
-                }
-                let kind = stop_outcome(idle.stop_reason);
-                if turn.acknowledgement.is_some() {
-                    return self.finish(kind, events);
-                }
-                // The notification stream can reach idle before the prompt acknowledgement.
-                turn.idle_outcome = Some(kind);
-            }
-            acp::SessionUpdate::UserMessage(message) if turn.started => {
-                if turn
-                    .acknowledgement
-                    .as_ref()
-                    .is_some_and(|id| *id != message.message_id)
-                {
-                    return Err(protocol_error(
-                        "ACP user message does not match the acknowledged prompt",
-                    ));
-                }
-                turn.user_message = Some(message.message_id);
-            }
-            update if turn.started && !self.background.contains(&update) => {
-                for kind in normalize(turn, update, project_steps, project_exploration)? {
-                    send_event(events, turn.correlation.clone(), kind)?;
-                }
-            }
-            _ => {}
+        {
+            turn.update(notification.update, events, project_steps)?;
         }
         Ok(())
     }
@@ -252,42 +178,23 @@ impl State {
     ) -> agent_client_protocol::Result<()> {
         let Some(turn) = self
             .active
-            .as_mut()
+            .as_ref()
             .filter(|turn| &turn.correlation == correlation)
         else {
             return Ok(());
         };
-        match result {
-            Ok(response) => {
-                if response.message_id.0.is_empty()
-                    || turn
-                        .user_message
-                        .as_ref()
-                        .is_some_and(|id| *id != response.message_id)
-                {
-                    return Err(protocol_error(
-                        "ACP prompt acknowledgement did not match the user message",
-                    ));
-                }
-                turn.acknowledgement = Some(response.message_id);
-                if let Some(kind) = turn.idle_outcome.take() {
-                    self.finish(kind, events)?;
-                }
-                Ok(())
-            }
-            Err(error) => {
-                let kind = if connection_lost(&error) {
-                    unknown()
-                } else if error.code == ErrorCode::REQUEST_CANCELLED {
-                    TurnEventKind::Cancelled
-                } else {
-                    TurnEventKind::Failed {
-                        message: request_error(error).to_string(),
-                    }
-                };
-                self.finish(kind, events)
-            }
-        }
+        let kind = match result {
+            Ok(response) => stop_outcome(response.stop_reason),
+            Err(error) if connection_lost(&error) => unknown(),
+            Err(error) if error.code == ErrorCode::REQUEST_CANCELLED => TurnEventKind::Cancelled,
+            Err(error) => TurnEventKind::Failed {
+                message: request_error(error).to_string(),
+            },
+        };
+        send_event(events, turn.correlation.clone(), kind)?;
+        self.active = None;
+        self.cancel_pending();
+        Ok(())
     }
 
     pub(crate) fn permission(
@@ -297,91 +204,57 @@ impl State {
         events: &mpsc::Sender<CanonicalTurnEvent>,
         enabled: bool,
     ) -> agent_client_protocol::Result<Option<WatchCancellation>> {
-        let Some(correlation) = self.interaction_turn(enabled, &request.session_id) else {
+        let cancellation = responder.cancellation();
+        let Some(turn) = self.active.as_ref().filter(|turn| {
+            enabled && turn.phase == TurnPhase::Prompting && turn.belongs_to(&request.session_id)
+        }) else {
             responder.respond(cancelled_permission())?;
             return Ok(None);
         };
+        if cancellation.is_cancelled() {
+            responder.respond(cancelled_permission())?;
+            return Ok(None);
+        }
+
+        let correlation = turn.correlation.clone();
         let request_id = self.request_id(responder.id())?;
         let payload = wire_value(&request)?;
-        send_event(
+        if let Err(error) = send_event(
             events,
             correlation,
             TurnEventKind::Approval {
                 request_id: request_id.clone(),
                 payload,
             },
-        )?;
-        Ok(Some(self.register(
-            request_id,
-            PendingInteraction::Approval {
-                responder,
-                options: request.options,
-            },
-        )))
-    }
-
-    pub(crate) fn question(
-        &mut self,
-        request: acp::CreateElicitationRequest,
-        responder: Responder<acp::CreateElicitationResponse>,
-        events: &mpsc::Sender<CanonicalTurnEvent>,
-        enabled: bool,
-    ) -> agent_client_protocol::Result<Option<WatchCancellation>> {
-        let acp::ElicitationMode::Form(form) = &request.mode else {
-            responder.respond(cancelled_question())?;
-            return Ok(None);
-        };
-        let acp::ElicitationScope::Session(scope) = &form.scope else {
-            responder.respond(cancelled_question())?;
-            return Ok(None);
-        };
-        let Some(correlation) = self.interaction_turn(enabled, &scope.session_id) else {
-            responder.respond(cancelled_question())?;
-            return Ok(None);
-        };
-        let request_id = self.request_id(responder.id())?;
-        let payload = wire_value(&request)?;
-        send_event(
-            events,
-            correlation,
-            TurnEventKind::Question {
-                request_id: request_id.clone(),
-                payload,
-            },
-        )?;
-        Ok(Some(self.register(
-            request_id,
-            PendingInteraction::Question {
-                responder,
-                schema: form.requested_schema.clone(),
-            },
-        )))
-    }
-
-    fn register(&mut self, id: String, interaction: PendingInteraction) -> WatchCancellation {
-        let cancellation = interaction.cancellation();
+        ) {
+            let _ = responder.respond(cancelled_permission());
+            return Err(error);
+        }
         let (resolved, resolution) = oneshot::channel();
         self.pending.insert(
-            id.clone(),
-            Pending {
-                interaction,
-                _resolution: resolved,
+            request_id.clone(),
+            PendingPermission {
+                responder,
+                options: request.options,
+                _resolved: resolved,
             },
         );
-        WatchCancellation {
-            id,
+        Ok(Some(WatchCancellation {
+            id: request_id,
             cancellation,
             resolution,
-        }
+        }))
     }
 
     pub(crate) fn resolve(
         &mut self,
         resolution: InteractionResolution,
     ) -> Result<(), HarnessError> {
-        if self.active.as_ref().is_none_or(|turn| {
-            turn.correlation != resolution.correlation || turn.idle_outcome.is_some()
-        }) {
+        if self
+            .active
+            .as_ref()
+            .is_none_or(|turn| turn.correlation != resolution.correlation)
+        {
             return Err(HarnessError::Unavailable(
                 "ACP interaction belongs to another turn".into(),
             ));
@@ -389,31 +262,25 @@ impl State {
         let pending = self.pending.get(&resolution.request_id).ok_or_else(|| {
             HarnessError::Unavailable("ACP interaction is no longer pending".into())
         })?;
-        if pending.interaction.cancellation().is_cancelled() {
+        let response = permission_response(&pending.options, resolution.response);
+        if pending.responder.cancellation().is_cancelled() {
             self.pending
                 .remove(&resolution.request_id)
                 .expect("validated pending request")
-                .interaction
                 .cancel();
             return Err(HarnessError::Unavailable(
                 "ACP agent cancelled the interaction".into(),
             ));
         }
-        let response = pending.interaction.response(resolution.response)?;
+
+        let response = response?;
         let pending = self
             .pending
             .remove(&resolution.request_id)
             .expect("validated pending request");
-        pending.interaction.send(response).map_err(|_| {
+        pending.responder.respond(response).map_err(|_| {
             HarnessError::Unknown("ACP interaction response delivery could not be confirmed".into())
         })
-    }
-
-    fn interaction_turn(&self, enabled: bool, id: &acp::SessionId) -> Option<TurnCorrelation> {
-        self.active
-            .as_ref()
-            .filter(|turn| enabled && turn.idle_outcome.is_none() && turn.belongs_to(id))
-            .map(|turn| turn.correlation.clone())
     }
 
     fn request_id(&mut self, wire: &acp::RequestId) -> agent_client_protocol::Result<String> {
@@ -423,21 +290,8 @@ impl State {
             .ok_or_else(|| protocol_error("ACP interaction sequence exhausted"))?;
         let wire_id =
             serde_json::to_string(wire).map_err(|_| protocol_error("invalid ACP request id"))?;
-        // The responder retains the precise JSON-RPC ID, including its wire type.
+        // Keep repeated wire IDs distinct in the host. The responder echoes the original ID.
         Ok(format!("{wire_id}/{}", self.request_sequence))
-    }
-
-    fn finish(
-        &mut self,
-        kind: TurnEventKind,
-        events: &mpsc::Sender<CanonicalTurnEvent>,
-    ) -> agent_client_protocol::Result<()> {
-        if let Some(turn) = &self.active {
-            send_event(events, turn.correlation.clone(), kind)?;
-        }
-        self.active = None;
-        self.cancel_pending();
-        Ok(())
     }
 
     pub(crate) fn disconnected(&mut self, events: &mpsc::Sender<CanonicalTurnEvent>) {
@@ -454,176 +308,75 @@ impl State {
         self.cancel_pending();
     }
 
+    pub(crate) fn cancel_turn_permissions(&mut self) {
+        if let Some(turn) = &mut self.active {
+            turn.phase = TurnPhase::Cancelling;
+        }
+        self.cancel_pending();
+    }
+
     fn cancel_pending(&mut self) {
-        for (_, pending) in std::mem::take(&mut self.pending) {
-            pending.interaction.cancel();
+        for pending in std::mem::take(&mut self.pending).into_values() {
+            pending.cancel();
         }
     }
 }
 
-enum InteractionResponse {
-    Approval(acp::RequestPermissionResponse),
-    Question(acp::CreateElicitationResponse),
-}
-
-impl PendingInteraction {
-    fn cancellation(&self) -> RequestCancellation {
-        match self {
-            Self::Approval { responder, .. } => responder.cancellation(),
-            Self::Question { responder, .. } => responder.cancellation(),
-        }
-    }
-
-    fn response(&self, value: Value) -> Result<InteractionResponse, HarnessError> {
-        match self {
-            Self::Approval { options, .. } => {
-                if let Ok(host) = serde_json::from_value::<HostPermission>(value.clone()) {
-                    let wanted = if host.approved {
-                        acp::PermissionOptionKind::AllowOnce
-                    } else {
-                        acp::PermissionOptionKind::RejectOnce
-                    };
-                    let response = match options.iter().find(|option| option.kind == wanted) {
-                        Some(option) => acp::RequestPermissionResponse::new(
-                            acp::RequestPermissionOutcome::Selected(
-                                acp::SelectedPermissionOutcome::new(option.option_id.clone()),
-                            ),
-                        ),
-                        None if host.approved => {
-                            return Err(HarnessError::Unsupported(
-                                "ACP agent did not offer a one-time approval".into(),
-                            ));
-                        }
-                        None => cancelled_permission(),
-                    };
-                    return Ok(InteractionResponse::Approval(response));
-                }
-                let decision: PermissionResolution =
-                    serde_json::from_value(value).map_err(|_| {
-                        HarnessError::Protocol("invalid ACP permission resolution".into())
-                    })?;
-                let response = match decision {
-                    PermissionResolution::Cancel => cancelled_permission(),
-                    PermissionResolution::Select { option_id } => {
-                        let option = options
-                            .iter()
-                            .find(|option| option.option_id.0.as_ref() == option_id)
-                            .ok_or_else(|| {
-                                HarnessError::Protocol(
-                                    "ACP permission option was not offered".into(),
-                                )
-                            })?;
-                        acp::RequestPermissionResponse::new(
-                            acp::RequestPermissionOutcome::Selected(
-                                acp::SelectedPermissionOutcome::new(option.option_id.clone()),
-                            ),
-                        )
-                    }
-                };
-                Ok(InteractionResponse::Approval(response))
-            }
-            Self::Question { schema, .. } => {
-                let value = if let Ok(host) = serde_json::from_value::<HostQuestion>(value.clone())
-                {
-                    host.question_response(schema)?
-                } else {
-                    value
-                };
-                let response: acp::CreateElicitationResponse = serde_json::from_value(value)
-                    .map_err(|_| {
-                        HarnessError::Protocol("invalid ACP elicitation resolution".into())
-                    })?;
-                match &response.action {
-                    acp::ElicitationAction::Accept(answer) => {
-                        if answer.content.as_ref().is_some_and(|fields| {
-                            fields
-                                .keys()
-                                .any(|key| !schema.properties.contains_key(key))
-                        }) || schema.required.iter().flatten().any(|key| {
-                            answer
-                                .content
-                                .as_ref()
-                                .is_none_or(|fields| !fields.contains_key(key))
-                        }) {
-                            return Err(HarnessError::Protocol(
-                                "ACP elicitation response fields do not match the request".into(),
-                            ));
-                        }
-                    }
-                    acp::ElicitationAction::Decline | acp::ElicitationAction::Cancel => {}
-                    _ => {
-                        return Err(HarnessError::Unsupported(
-                            "ACP elicitation action is unsupported".into(),
-                        ));
-                    }
-                }
-                Ok(InteractionResponse::Question(response))
-            }
-        }
-    }
-
-    fn send(self, response: InteractionResponse) -> agent_client_protocol::Result<()> {
-        match (self, response) {
-            (Self::Approval { responder, .. }, InteractionResponse::Approval(response)) => {
-                responder.respond(response)
-            }
-            (Self::Question { responder, .. }, InteractionResponse::Question(response)) => {
-                responder.respond(response)
-            }
-            _ => Err(protocol_error("ACP interaction response type mismatch")),
-        }
-    }
-
+impl PendingPermission {
     fn cancel(self) {
-        let _ = match self {
-            Self::Approval { responder, .. } => responder.respond(cancelled_permission()),
-            Self::Question { responder, .. } => responder.respond(cancelled_question()),
-        };
+        let _ = self.responder.respond(cancelled_permission());
     }
 }
 
-impl HostQuestion {
-    fn question_response(self, schema: &acp::ElicitationSchema) -> Result<Value, HarnessError> {
-        if !self.approved {
-            return Ok(json!({"action": "decline"}));
+fn permission_response(
+    options: &[acp::PermissionOption],
+    value: Value,
+) -> Result<acp::RequestPermissionResponse, HarnessError> {
+    let decision: PermissionDecision = serde_json::from_value(value)
+        .map_err(|_| HarnessError::Protocol("invalid ACP permission resolution".into()))?;
+    let option_id = match &decision {
+        PermissionDecision::Host(HostPermission { approved }) => {
+            let wanted = if *approved {
+                acp::PermissionOptionKind::AllowOnce
+            } else {
+                acp::PermissionOptionKind::RejectOnce
+            };
+            match options.iter().find(|option| option.kind == wanted) {
+                Some(option) => option.option_id.0.as_ref(),
+                None if *approved => {
+                    return Err(HarnessError::Unsupported(
+                        "ACP agent did not offer a one-time approval".into(),
+                    ));
+                }
+                None => return Ok(cancelled_permission()),
+            }
         }
-        let Some(answer) = self.answer else {
-            return Ok(json!({"action": "accept"}));
-        };
-        let structured = serde_json::from_str::<Value>(&answer).ok();
-        if let Some(object @ Value::Object(_)) = structured {
-            return Ok(json!({"action":"accept", "content":object}));
+        PermissionDecision::Explicit(PermissionResolution::Select { option_id }) => option_id,
+        PermissionDecision::Explicit(PermissionResolution::Cancel) => {
+            return Ok(cancelled_permission());
         }
-        let Some((field, property)) = schema
-            .properties
-            .first()
-            .filter(|_| schema.properties.len() == 1)
-        else {
-            return Err(HarnessError::Protocol(
-                "ACP form requires a JSON object answer".into(),
-            ));
-        };
-        let property_type = wire_value(property)
-            .ok()
-            .and_then(|property| property.get("type").cloned());
-        let field_value = if property_type.as_ref().and_then(Value::as_str) == Some("string") {
-            Value::String(answer)
-        } else {
-            structured
-                .ok_or_else(|| HarnessError::Protocol("ACP form answer is not valid JSON".into()))?
-        };
-        let mut content = serde_json::Map::new();
-        content.insert(field.clone(), field_value);
-        Ok(json!({"action":"accept", "content":content}))
+    };
+    let mut matching = options
+        .iter()
+        .filter(|option| option.option_id.0.as_ref() == option_id);
+    let option = matching
+        .next()
+        .filter(|_| !option_id.is_empty())
+        .ok_or_else(|| HarnessError::Protocol("ACP permission option was not offered".into()))?;
+    if matching.next().is_some() {
+        return Err(HarnessError::Protocol(
+            "ACP permission option ID is ambiguous".into(),
+        ));
     }
+    Ok(acp::RequestPermissionResponse::new(
+        acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
+            option.option_id.clone(),
+        )),
+    ))
 }
 
 fn cancelled_permission() -> acp::RequestPermissionResponse {
-    acp::RequestPermissionResponse::new(acp::CancelledPermissionOutcome::new().into())
-}
-
-fn cancelled_question() -> acp::CreateElicitationResponse {
-    acp::CreateElicitationResponse::new(acp::ElicitationAction::Cancel)
+    acp::RequestPermissionResponse::new(acp::RequestPermissionOutcome::Cancelled)
 }
 
 fn unknown() -> TurnEventKind {
@@ -632,24 +385,21 @@ fn unknown() -> TurnEventKind {
     }
 }
 
-fn stop_outcome(reason: Option<acp::StopReason>) -> TurnEventKind {
+fn stop_outcome(reason: acp::StopReason) -> TurnEventKind {
     match reason {
-        Some(acp::StopReason::EndTurn) => TurnEventKind::Completed,
-        Some(acp::StopReason::Cancelled) => TurnEventKind::Cancelled,
-        Some(acp::StopReason::MaxTokens) => TurnEventKind::Failed {
+        acp::StopReason::EndTurn => TurnEventKind::Completed,
+        acp::StopReason::Cancelled => TurnEventKind::Cancelled,
+        acp::StopReason::MaxTokens => TurnEventKind::Failed {
             message: "ACP turn reached the token limit".into(),
         },
-        Some(acp::StopReason::MaxTurnRequests) => TurnEventKind::Failed {
+        acp::StopReason::MaxTurnRequests => TurnEventKind::Failed {
             message: "ACP turn reached the request limit".into(),
         },
-        Some(acp::StopReason::Refusal) => TurnEventKind::Failed {
+        acp::StopReason::Refusal => TurnEventKind::Failed {
             message: "ACP agent refused the turn".into(),
         },
-        Some(acp::StopReason::Error(_)) => TurnEventKind::Failed {
-            message: "ACP agent reported a failed turn".into(),
-        },
         _ => TurnEventKind::Unknown {
-            message: "ACP idle update had no recognized stop reason".into(),
+            message: "ACP prompt response had an unrecognized stop reason".into(),
         },
     }
 }
@@ -670,263 +420,53 @@ pub(crate) fn dispatch<T>(
     result
 }
 
-fn normalize(
-    turn: &mut ActiveTurn,
-    update: acp::SessionUpdate,
-    project_steps: bool,
-    project_exploration: bool,
-) -> agent_client_protocol::Result<Vec<TurnEventKind>> {
-    let event = match update {
-        acp::SessionUpdate::AgentMessageChunk(chunk) => {
-            turn.text.chunk(chunk)?.map(TextUpdate::message)
-        }
-        acp::SessionUpdate::AgentThoughtChunk(chunk) => {
-            turn.thoughts.chunk(chunk)?.map(TextUpdate::thought)
-        }
-        acp::SessionUpdate::AgentMessage(message) => turn
-            .text
-            .snapshot(message.message_id, message.content)?
-            .map(TextUpdate::message),
-        acp::SessionUpdate::AgentThought(thought) => turn
-            .thoughts
-            .snapshot(thought.message_id, thought.content)?
-            .map(TextUpdate::thought),
-        acp::SessionUpdate::ToolCallUpdate(update) => return tool_events(turn, update),
-        acp::SessionUpdate::ToolCallContentChunk(chunk) => Some(TurnEventKind::ToolUpdate {
-            request_id: chunk.tool_call_id.to_string(),
-            status: "content".into(),
-            output: Some(wire_value(&chunk.content)?),
-        }),
-        acp::SessionUpdate::TerminalUpdate(update) => {
-            let item = turn
-                .terminals
-                .entry(update.terminal_id.clone())
-                .or_default();
-            if !update.capabilities.is_undefined() {
-                item.cancellable = update
-                    .capabilities
-                    .value()
-                    .is_some_and(|capabilities| capabilities.cancel.is_some());
-            }
-            item.finished |= update.exit_status.is_value();
-            Some(TurnEventKind::ToolUpdate {
-                request_id: format!("terminal:{}", update.terminal_id),
-                status: if item.finished {
-                    "exited".into()
-                } else {
-                    "terminal".into()
-                },
-                output: Some(wire_value(&update)?),
-            })
-        }
-        acp::SessionUpdate::TerminalOutputChunk(chunk) => Some(TurnEventKind::ToolUpdate {
-            request_id: format!("terminal:{}", chunk.terminal_id),
-            status: "terminal_output".into(),
-            output: Some(wire_value(&chunk)?),
-        }),
-        acp::SessionUpdate::PlanUpdate(update) if project_steps => {
-            let id = match &update.plan {
-                acp::PlanUpdateContent::Items(items) => &items.plan_id,
-                acp::PlanUpdateContent::Markdown(plan) => &plan.plan_id,
-                acp::PlanUpdateContent::Other(plan) => &plan.plan_id,
-                _ => return Ok(Vec::new()),
-            };
-            Some(TurnEventKind::StepList {
-                request_id: id.to_string(),
-                payload: wire_value(&update.plan)?,
-            })
-        }
-        acp::SessionUpdate::PlanRemoved(update) if project_steps => Some(TurnEventKind::StepList {
-            request_id: update.plan_id.to_string(),
-            payload: json!({"removed": true}),
-        }),
-        acp::SessionUpdate::SubagentUpdate(update) if project_exploration => {
-            Some(TurnEventKind::Exploration {
-                request_id: update.session_id.to_string(),
-                payload: wire_value(&update)?,
-            })
-        }
-        _ => None,
+fn text_fragment(
+    chunk: acp::ContentChunk,
+    bytes: &mut usize,
+) -> agent_client_protocol::Result<Option<String>> {
+    let acp::ContentBlock::Text(content) = chunk.content else {
+        return Ok(None);
     };
-    Ok(event.into_iter().collect())
+    if content.text.is_empty() {
+        return Ok(None);
+    }
+    let next = bytes.saturating_add(content.text.len());
+    if next > 4 * 1024 * 1024 {
+        return Err(protocol_error("ACP turn exceeded its text stream limit"));
+    }
+    *bytes = next;
+    Ok(Some(content.text))
 }
 
-fn tool_events(
-    turn: &mut ActiveTurn,
-    update: acp::ToolCallUpdate,
-) -> agent_client_protocol::Result<Vec<TurnEventKind>> {
-    let first = !turn.tools.contains_key(&update.tool_call_id);
-    let item = turn.tools.entry(update.tool_call_id.clone()).or_default();
-    if !update.capabilities.is_undefined() {
-        item.cancellable = update
-            .capabilities
-            .value()
-            .is_some_and(|capabilities| capabilities.cancel.is_some());
-    }
-    item.finished |= matches!(
-        update.status.value(),
-        Some(
-            acp::ToolCallStatus::Completed
-                | acp::ToolCallStatus::Failed
-                | acp::ToolCallStatus::Cancelled
-        )
-    );
-    let request_id = update.tool_call_id.to_string();
-    let mut events = Vec::with_capacity(2);
-    if first {
-        events.push(TurnEventKind::ToolCall {
-            request_id: request_id.clone(),
-            name: update
-                .name
-                .take()
-                .or_else(|| update.title.take())
-                .unwrap_or_default(),
-            input: update.raw_input.take().unwrap_or(Value::Null),
-        });
-    }
-    let output = match (update.raw_output, update.content) {
-        (MaybeUndefined::Value(output), _) => Some(output),
-        (MaybeUndefined::Null, _) => Some(Value::Null),
-        (MaybeUndefined::Undefined, MaybeUndefined::Value(content)) => Some(wire_value(&content)?),
-        (MaybeUndefined::Undefined, MaybeUndefined::Null) => Some(Value::Null),
-        _ => None,
+fn tool_update(
+    request_id: String,
+    status: Option<acp::ToolCallStatus>,
+    raw_output: Option<Value>,
+    content: Option<Vec<acp::ToolCallContent>>,
+) -> agent_client_protocol::Result<Option<TurnEventKind>> {
+    let output = match (raw_output, content) {
+        (raw, None) => raw,
+        (None, Some(content)) => Some(wire_value(&content)?),
+        (Some(raw), Some(content)) => Some(json!({
+            "rawOutput": raw,
+            "content": wire_value(&content)?,
+        })),
     };
-    if output.is_some() || !update.status.is_undefined() {
-        let status = match update.status {
-            MaybeUndefined::Value(status) => wire_value(&status)?,
-            MaybeUndefined::Null => Value::String("pending".into()),
-            MaybeUndefined::Undefined => Value::String("updated".into()),
-        };
-        events.push(TurnEventKind::ToolUpdate {
-            request_id,
-            status: status.as_str().unwrap_or("updated").into(),
-            output,
-        });
+    if status.is_none() && output.is_none() {
+        return Ok(None);
     }
-    Ok(events)
-}
-
-enum TextUpdate {
-    Delta(String),
-    Replace(String),
-}
-
-impl TextUpdate {
-    fn message(self) -> TurnEventKind {
-        match self {
-            Self::Delta(text) => TurnEventKind::TextDelta { text },
-            Self::Replace(text) => TurnEventKind::TextReplacement { text },
-        }
-    }
-
-    fn thought(self) -> TurnEventKind {
-        match self {
-            Self::Delta(text) => TurnEventKind::ThoughtDelta { text },
-            Self::Replace(text) => TurnEventKind::ThoughtReplacement { text },
-        }
-    }
-}
-
-#[derive(Default)]
-struct MessageStream {
-    order: Vec<String>,
-    positions: HashMap<acp::MessageId, usize>,
-    bytes: usize,
-}
-
-impl MessageStream {
-    fn position(&mut self, id: acp::MessageId) -> agent_client_protocol::Result<usize> {
-        if let Some(&index) = self.positions.get(&id) {
-            return Ok(index);
-        }
-        if self.order.len() >= 4096 {
-            return Err(protocol_error("ACP turn exceeded its message count limit"));
-        }
-        let index = self.order.len();
-        self.order.push(String::new());
-        self.positions.insert(id, index);
-        Ok(index)
-    }
-
-    fn resize(&mut self, previous: usize, next: usize) -> agent_client_protocol::Result<()> {
-        let bytes = self.bytes.saturating_sub(previous).saturating_add(next);
-        if bytes > 4 * 1024 * 1024 {
-            return Err(protocol_error("ACP turn exceeded its text stream limit"));
-        }
-        self.bytes = bytes;
-        Ok(())
-    }
-
-    fn append(
-        &mut self,
-        id: acp::MessageId,
-        text: String,
-    ) -> agent_client_protocol::Result<Option<TextUpdate>> {
-        if text.is_empty() {
-            return Ok(None);
-        }
-        let index = self.position(id)?;
-        self.resize(0, text.len())?;
-        self.order[index].push_str(&text);
-        if index + 1 == self.order.len() {
-            Ok(Some(TextUpdate::Delta(text)))
-        } else {
-            Ok(Some(TextUpdate::Replace(self.order.concat())))
-        }
-    }
-
-    fn chunk(
-        &mut self,
-        chunk: acp::ContentChunk,
-    ) -> agent_client_protocol::Result<Option<TextUpdate>> {
-        let acp::ContentBlock::Text(content) = chunk.content else {
-            return Ok(None);
-        };
-        self.append(chunk.message_id, content.text)
-    }
-
-    fn snapshot(
-        &mut self,
-        id: acp::MessageId,
-        content: MaybeUndefined<Vec<acp::ContentBlock>>,
-    ) -> agent_client_protocol::Result<Option<TextUpdate>> {
-        let replacement = match content {
-            MaybeUndefined::Undefined => return Ok(None),
-            MaybeUndefined::Null => String::new(),
-            MaybeUndefined::Value(blocks) => blocks
-                .into_iter()
-                .filter_map(|block| match block {
-                    acp::ContentBlock::Text(content) => Some(content.text),
-                    _ => None,
-                })
-                .collect(),
-        };
-        self.replace(id, replacement)
-    }
-
-    fn replace(
-        &mut self,
-        id: acp::MessageId,
-        replacement: String,
-    ) -> agent_client_protocol::Result<Option<TextUpdate>> {
-        let index = self.position(id)?;
-        if self.order[index] == replacement {
-            return Ok(None);
-        }
-        self.resize(self.order[index].len(), replacement.len())?;
-        let delta = (index + 1 == self.order.len())
-            .then(|| {
-                replacement
-                    .strip_prefix(self.order[index].as_str())
-                    .map(str::to_owned)
-            })
-            .flatten();
-        self.order[index] = replacement;
-        Ok(Some(match delta {
-            Some(delta) => TextUpdate::Delta(delta),
-            None => TextUpdate::Replace(self.order.concat()),
-        }))
-    }
+    let status = match status {
+        Some(acp::ToolCallStatus::Pending) => "pending",
+        Some(acp::ToolCallStatus::InProgress) => "in_progress",
+        Some(acp::ToolCallStatus::Completed) => "completed",
+        Some(acp::ToolCallStatus::Failed) => "failed",
+        _ => "updated",
+    };
+    Ok(Some(TurnEventKind::ToolUpdate {
+        request_id,
+        status: status.into(),
+        output,
+    }))
 }
 
 fn send_event(
@@ -952,40 +492,104 @@ mod tests {
     use super::*;
 
     #[test]
-    fn authoritative_message_changes_preserve_order_and_can_clear_text() {
-        let a = acp::MessageId::new("a");
-        let b = acp::MessageId::new("b");
-        let mut stream = MessageStream::default();
-        assert!(matches!(
-            stream.append(a.clone(), "old".into()).unwrap(),
-            Some(TextUpdate::Delta(_))
-        ));
-        assert!(matches!(
-            stream.append(b.clone(), " second".into()).unwrap(),
-            Some(TextUpdate::Delta(_))
-        ));
-        let correction = stream
-            .replace(a.clone(), "corrected".into())
-            .unwrap()
-            .unwrap()
-            .message();
+    fn tool_update_preserves_both_file_diff_and_raw_output() {
+        let diff = acp::Diff::new("/repo/file", "updated").old_text("original".to_owned());
+        let event = tool_update(
+            "tool".into(),
+            Some(acp::ToolCallStatus::Completed),
+            Some(json!("ok")),
+            Some(vec![diff.into()]),
+        )
+        .unwrap();
+
         assert_eq!(
-            correction,
-            TurnEventKind::TextReplacement {
-                text: "corrected second".into()
+            event,
+            Some(TurnEventKind::ToolUpdate {
+                request_id: "tool".into(),
+                status: "completed".into(),
+                output: Some(json!({
+                    "rawOutput": "ok",
+                    "content": [{"type": "diff", "path": "/repo/file", "oldText": "original", "newText": "updated"}],
+                })),
+            })
+        );
+    }
+
+    #[test]
+    fn ambiguous_wire_permission_option_fails_closed() {
+        let offered = [
+            acp::PermissionOption::new("same", "Allow", acp::PermissionOptionKind::AllowOnce),
+            acp::PermissionOption::new("same", "Reject", acp::PermissionOptionKind::RejectOnce),
+        ];
+
+        for decision in [
+            json!({"approved": true}),
+            json!({"action": "select", "option_id": "same"}),
+        ] {
+            assert!(matches!(
+                permission_response(&offered, decision),
+                Err(HarnessError::Protocol(_))
+            ));
+        }
+        assert_eq!(
+            permission_response(&offered, json!({"action": "cancel"})).unwrap(),
+            cancelled_permission()
+        );
+    }
+
+    #[test]
+    fn overflowing_prompt_result_preserves_correlated_unknown_outcome() {
+        let correlation = TurnCorrelation {
+            provider_handle: "session".into(),
+            logical_turn_id: "turn".into(),
+        };
+        let state = SharedState::default();
+        state.lock().unwrap().active = Some(ActiveTurn::new(correlation.clone()));
+        let (events, mut receiver) = mpsc::channel(1);
+        let shutdown = Notify::new();
+
+        dispatch(&state, &events, &shutdown, |state| {
+            state.update(
+                acp::SessionNotification::new(
+                    "session",
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new("fragment")),
+                    )),
+                ),
+                &events,
+                false,
+            )
+        })
+        .unwrap();
+        assert!(
+            dispatch(&state, &events, &shutdown, |state| {
+                state.acknowledge(
+                    &correlation,
+                    Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
+                    &events,
+                )
+            })
+            .is_err()
+        );
+
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            CanonicalTurnEvent {
+                correlation: correlation.clone(),
+                kind: TurnEventKind::TextDelta {
+                    text: "fragment".into()
+                },
             }
         );
-        let clear = stream
-            .snapshot(b, MaybeUndefined::Null)
-            .unwrap()
-            .unwrap()
-            .thought();
+        let mut state = state.lock().unwrap();
+        assert!(state.closed);
+        assert!(state.active.is_none());
         assert_eq!(
-            clear,
-            TurnEventKind::ThoughtReplacement {
-                text: "corrected".into()
+            state.terminal.take().unwrap(),
+            CanonicalTurnEvent {
+                correlation,
+                kind: unknown()
             }
         );
-        assert!(stream.replace(a, "corrected".into()).unwrap().is_none());
     }
 }

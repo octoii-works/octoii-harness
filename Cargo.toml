@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -17,8 +17,8 @@ repository = "https://github.com/octoii-works/octoii-harness"
 
 [workspace.dependencies]
 async-trait = "0.1"
-octoii-harness-core = { path = "crates/octoii-harness-core", version = "0.0.1" }
-octoii-harness-acp = { path = "crates/octoii-harness-acp", version = "0.0.1" }
+octoii-harness-core = { path = "crates/octoii-harness-core", version = "0.0.2" }
+octoii-harness-acp = { path = "crates/octoii-harness-acp", version = "0.0.2" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3"

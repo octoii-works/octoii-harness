@@ -43,7 +43,6 @@ dependencies = [
  "serde_json",
  "serde_with",
  "strum",
- "uuid",
 ]
 
 [[package]]
@@ -629,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "octoii-harness-acp"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -644,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "octoii-harness-claude"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "octoii-harness-core",
@@ -656,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "octoii-harness-codex"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "octoii-harness-core",
@@ -667,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "octoii-harness-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "serde",
@@ -679,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "octoii-harness-plugin"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "octoii-harness-acp",
  "octoii-harness-core",

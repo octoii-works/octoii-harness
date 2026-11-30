@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use agent_client_protocol::Agent;
-use agent_client_protocol::v2::{ConnectionTo, schema as acp};
+use agent_client_protocol::v1::{ConnectionTo, schema as acp};
 use octoii_harness_core::{ContinuationOperation, HarnessCapabilities, HarnessError, OpenSession};
 
 use crate::request_error;
@@ -132,7 +132,7 @@ impl Session {
         let response = connection
             .send_request(acp::SetSessionConfigOptionRequest::new(
                 self.id.clone(),
-                option.config_id.clone(),
+                option.id.clone(),
                 acp::SessionConfigValueId::new(value),
             ))
             .block_task()

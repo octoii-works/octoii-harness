@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
-use octoii_harness_acp::{AcpAdapter, AcpDialect, AcpLaunch, AcpOperations, CustomAcpDialect};
+use octoii_harness_acp::{AcpAdapter, AcpDialect, AcpLaunch, CustomAcpDialect};
 use octoii_harness_core::{HarnessCapabilities, HarnessError};
 use semver::VersionReq;
 use serde::Deserialize;
@@ -24,7 +24,7 @@ struct Manifest {
     #[serde(default)]
     argv: Vec<String>,
     supported_versions: String,
-    protocol_versions: BTreeSet<u16>,
+    protocol_versions: Vec<u16>,
     #[serde(default)]
     environment: EnvironmentRequirements,
     #[serde(default)]
@@ -57,9 +57,6 @@ struct Capabilities {
     controls: BTreeSet<octoii_harness_core::HarnessControl>,
     continuation: BTreeSet<octoii_harness_core::ContinuationOperation>,
     interactions: BTreeSet<octoii_harness_core::NativeInteraction>,
-    fork: bool,
-    cancel_tool_call: bool,
-    cancel_terminal: bool,
 }
 
 impl HarnessManifest {
@@ -118,11 +115,6 @@ impl HarnessManifest {
             ));
         }
         let executable = resolve_executable(directory, executable)?;
-        let operations = AcpOperations {
-            fork: capabilities.fork,
-            cancel_tool_call: capabilities.cancel_tool_call,
-            cancel_terminal: capabilities.cancel_terminal,
-        };
         let capabilities = HarnessCapabilities {
             permission_modes: capabilities.permission_modes,
             controls: capabilities.controls,
@@ -137,7 +129,6 @@ impl HarnessManifest {
             protocol_versions,
             required_environment: environment.required.clone(),
             capabilities,
-            operations,
         })?;
         Ok(Self {
             dialect,
@@ -222,7 +213,7 @@ transport = "stdio"
 executable = "./bridge"
 argv = ["--acp", "--stdio"]
 supported_versions = ">=1.5.1"
-protocol_versions = [2]
+protocol_versions = [1]
 
 [environment]
 required = ["PLUGIN_API_KEY"]
@@ -232,9 +223,7 @@ optional = ["PLUGIN_REGION"]
 permission_modes = ["plan"]
 controls = ["interrupt", "steer"]
 continuation = ["resume"]
-interactions = ["approval", "question"]
-fork = true
-cancel_tool_call = true
+interactions = ["approval", "step_list", "question", "exploration"]
 "#;
 
     #[test]
@@ -249,14 +238,6 @@ cancel_tool_call = true
             manifest.environment().required,
             BTreeSet::from(["PLUGIN_API_KEY".to_owned()])
         );
-        assert_eq!(
-            dialect.declared_operations(),
-            AcpOperations {
-                fork: true,
-                cancel_tool_call: true,
-                cancel_terminal: false,
-            }
-        );
         let capabilities = dialect.declared_capabilities();
         assert_eq!(
             capabilities.controls,
@@ -264,7 +245,7 @@ cancel_tool_call = true
         );
         assert_eq!(
             capabilities.interactions,
-            BTreeSet::from([NativeInteraction::Approval, NativeInteraction::Question])
+            BTreeSet::from([NativeInteraction::Approval, NativeInteraction::StepList])
         );
     }
 
@@ -274,7 +255,10 @@ cancel_tool_call = true
         for (from, to) in [
             ("protocol = \"acp\"", "protocol = \"custom\""),
             ("transport = \"stdio\"", "transport = \"http\""),
-            ("[2]", "[1]"),
+            ("[1]", "[2]"),
+            ("[1]", "[1, 2]"),
+            ("[1]", "[1, 1]"),
+            ("[1]", "[]"),
             ("./bridge", "../elsewhere"),
             (">=1.5.1", "not a semver range"),
             ("PLUGIN_REGION", "PLUGIN_API_KEY"),
@@ -285,5 +269,14 @@ cancel_tool_call = true
             );
         }
         assert!(HarnessManifest::parse("../provider", &directory, PLUGIN).is_err());
+    }
+
+    #[test]
+    fn rejects_preview_operation_fields() {
+        let directory = std::env::temp_dir();
+        for field in ["fork", "cancel_tool_call", "cancel_terminal"] {
+            let source = format!("{PLUGIN}{field} = true\n");
+            assert!(HarnessManifest::parse("provider", &directory, &source).is_err());
+        }
     }
 }
