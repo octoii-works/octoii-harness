@@ -1,0 +1,25 @@
+[package]
+name = "octoii-harness-acp"
+description = "Typed ACP stdio adapters for Octoii harnesses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+agent-client-protocol = { version = "=5.6.1", features = ["unstable_protocol_v2", "unstable_session_fork"] }
+async-trait.workspace = true
+octoii-harness-core.workspace = true
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["compat"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
